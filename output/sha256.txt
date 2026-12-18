@@ -1,0 +1,1 @@
+676d49507a68e2ff5fcb953c0640248561768b168e83d7023da1a8dcd6a415dc *deskflow-1.27.0.1-win-x64-portable.zip
