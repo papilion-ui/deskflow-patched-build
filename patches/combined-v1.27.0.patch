@@ -1,0 +1,126 @@
+diff --git a/src/lib/platform/MSWindowsComputer.cpp b/src/lib/platform/MSWindowsComputer.cpp
+index 6178517..d242f79 100644
+--- a/src/lib/platform/MSWindowsComputer.cpp
++++ b/src/lib/platform/MSWindowsComputer.cpp
+@@ -31,6 +31,8 @@
+ #include <Shlobj.h>
+ #include <algorithm>
+ #include <comutil.h>
++#include <cstdlib>
++#include <iterator>
+ #include <string.h>
+ 
+ // suppress warning about GetVersionEx, which is used indirectly in this
+@@ -674,6 +676,16 @@ bool MSWindowsComputer::isAnyMouseButtonDown(uint32_t &buttonID) const
+ 
+   for (uint32_t i = 1; i < sizeof(m_buttons) / sizeof(m_buttons[0]); ++i) {
+     if (m_buttons[i]) {
++      // the hook can miss a release (e.g. it happened on the secure desktop
++      // or the event was injected), which would lock the cursor to this
++      // computer until the button is clicked again. if windows says no
++      // button is down then the press is stale.
++      if (!isAnyMouseButtonDownAsync()) {
++        LOG_DEBUG("clearing stale press of \"%s\"", buttonToName[i]);
++        std::fill(std::begin(m_buttons), std::end(m_buttons), false);
++        return false;
++      }
++
+       buttonID = i;
+       LOG_DEBUG("locked by \"%s\"", buttonToName[i]);
+       return true;
+@@ -683,6 +695,16 @@ bool MSWindowsComputer::isAnyMouseButtonDown(uint32_t &buttonID) const
+   return false;
+ }
+ 
++bool MSWindowsComputer::isAnyMouseButtonDownAsync()
++{
++  for (int vk : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}) {
++    if ((GetAsyncKeyState(vk) & 0x8000) != 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ void MSWindowsComputer::getCursorCenter(int32_t &x, int32_t &y) const
+ {
+   x = m_xCenter;
+@@ -1259,9 +1281,10 @@ bool MSWindowsComputer::onMouseMove(int32_t mx, int32_t my)
+     // it's probably a bogus motion that we want to
+     // ignore (see warpCursorNoFlush() for a further
+     // description).
++    // the center is on the primary monitor (at 0,0), so measure to that monitor's edges, not the
++    // whole desktop's: on multi-monitor setups the desktop's edges let fabricated deltas through (#10030)
+     static int32_t bogusZoneSize = 10;
+-    if (-x + bogusZoneSize > m_xCenter - m_x || x + bogusZoneSize > m_x + m_w - m_xCenter ||
+-        -y + bogusZoneSize > m_yCenter - m_y || y + bogusZoneSize > m_y + m_h - m_yCenter) {
++    if (std::abs(x) + bogusZoneSize > m_xCenter || std::abs(y) + bogusZoneSize > m_yCenter) {
+ 
+       LOG_DEBUG("dropped bogus delta motion: %+d,%+d", x, y);
+     } else {
+diff --git a/src/lib/platform/MSWindowsComputer.h b/src/lib/platform/MSWindowsComputer.h
+index d731670..bcef38f 100644
+--- a/src/lib/platform/MSWindowsComputer.h
++++ b/src/lib/platform/MSWindowsComputer.h
+@@ -175,6 +175,9 @@ private: // HACK
+   bool onDisplayChange();
+   void onClipboardChange();
+ 
++  // true if windows reports any mouse button as physically down
++  static bool isAnyMouseButtonDownAsync();
++
+   // warp cursor without discarding queued events
+   void warpCursorNoFlush(int32_t x, int32_t y);
+ 
+@@ -316,7 +319,8 @@ private:
+   HotKeyToIDMap m_hotKeyToIDMap;
+ 
+   // map of button state
+-  bool m_buttons[NumButtonIDs];
++  // mutable so isAnyMouseButtonDown() can drop a press whose release we missed
++  mutable bool m_buttons[NumButtonIDs];
+ 
+   // m_hasMouse is true if there's a mouse attached to the system or
+   // mouse keys is simulating one.  we track this so we can force the
+diff --git a/src/lib/server/Server.cpp b/src/lib/server/Server.cpp
+index 4d5465c..6689c10 100644
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -825,8 +825,16 @@ bool Server::isSwitchOkay(
+   if (!allowSwitch && m_switchWaitDelay > 0.0) {
+     if (isNewDirection || !isSwitchWaitStarted()) {
+       startSwitchWait(x, y);
++      preventSwitch = true;
++    } else if (m_switchWaitElapsed.getTime() < m_switchWaitDelay) {
++      preventSwitch = true;
++    } else {
++      // the wait is over but its timer has not fired: the event queue only
++      // runs timers when it has no other events, so a steady stream of
++      // motion (a high polling rate mouse pushing against the edge) holds
++      // the timer back for as long as the user keeps pushing. switch now.
++      LOG_VERBOSE("switch wait elapsed");
+     }
+-    preventSwitch = true;
+   }
+ 
+   // are we in a locked corner?  first check if computer has the option set
+@@ -959,6 +967,7 @@ void Server::startSwitchWait(int32_t x, int32_t y)
+   m_switchWaitX = x;
+   m_switchWaitY = y;
+   m_switchWaitTimer = m_events->newOneShotTimer(m_switchWaitDelay, this);
++  m_switchWaitElapsed.reset();
+   LOG_VERBOSE("waiting to switch");
+ }
+ 
+diff --git a/src/lib/server/Server.h b/src/lib/server/Server.h
+index 2bed086..3c43ae9 100644
+--- a/src/lib/server/Server.h
++++ b/src/lib/server/Server.h
+@@ -391,6 +391,7 @@ private:
+   BaseClientProxy *m_switchComputer = nullptr;
+   double m_switchWaitDelay = 0.0;
+   EventQueueTimer *m_switchWaitTimer = nullptr;
++  Stopwatch m_switchWaitElapsed;
+ 
+   // delay for double-tap computer switching
+   double m_switchTwoTapDelay = 0.0;
